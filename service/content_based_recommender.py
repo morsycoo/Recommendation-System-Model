@@ -1,53 +1,43 @@
-from sklearn.metrics.pairwise import cosine_similarity
+"""Compatibility facade for callers of the original recommender class.
+
+New applications should use the versioned routes from
+``recommendation.app``. This facade reads the new joblib artifact and event
+store instead of loading the old, incomplete pickle collection.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+import joblib
 import pandas as pd
-import pickle
-import os
+
+from recommendation.config import ARTIFACT_PATH, DATABASE_PATH
+from recommendation.storage import EventStore
 
 
 class ContentBasedRecommender:
-    MODEL_NAME = 'Content-Based'
-    user_profiles = None
-    tfidf_matrix = None
-    item_ids = None
-    model = None
+    MODEL_NAME = "Hybrid-Content-Collaborative"
 
-    def __init__(self, items_df=None):
-        # self.item_ids = item_ids
+    def __init__(self, items_df=None, artifact_path: str | Path = ARTIFACT_PATH,
+                 database_path: str | Path = DATABASE_PATH):
+        artifact = joblib.load(artifact_path)
+        if artifact.get("schema_version") != 1:
+            raise ValueError("Unsupported model artifact schema")
+        self.model = artifact["model"]
         self.items_df = items_df
-        dirname = os.path.dirname(__file__)
-        self.user_profiles = pickle.load(open(os.path.join(dirname, 'user_profiles.p'), "rb"))
-        self.tfidf_matrix = pickle.load(open(os.path.join(dirname, 'tfidf_matrix.p'), "rb"))
-        self.item_ids = pickle.load(open(os.path.join(dirname, 'item_ids.p'), "rb"))
-        self.model = pickle.load(open(os.path.join(dirname, 'content_based_recommender_model.p'), "rb"))
+        self.store = EventStore(database_path)
 
     def get_model_name(self):
         return self.MODEL_NAME
 
-    def _get_similar_items_to_user_profile(self, person_id, topn=15):
-        # Computes the cosine similarity between the user profile and all item profiles
-        cosine_similarities = cosine_similarity(self.user_profiles[person_id], self.tfidf_matrix)
-        # Gets the top similar items
-        similar_indices = cosine_similarities.argsort().flatten()[-topn:]
-        # Sort the similar items by similarity
-        similar_items = sorted([(self.item_ids[i], cosine_similarities[0, i]) for i in similar_indices],
-                               key=lambda x: -x[1])
-        return similar_items
-
-    def recommend_items(self, user_id, items_to_ignore=[], topn=15, verbose=False):
-        similar_items = self._get_similar_items_to_user_profile(user_id)
-        # Ignores items the user has already interacted
-        similar_items_filtered = list(filter(lambda x: x[0] not in items_to_ignore, similar_items))
-
-        recommendations_df = pd.DataFrame(similar_items_filtered, columns=['contentId', 'recStrength']) \
-            .head(topn)
-
+    def recommend_items(self, user_id, items_to_ignore=None, topn=15, verbose=False):
+        ignored = {str(item) for item in (items_to_ignore or [])}
+        events = self.store.user_events(str(user_id))
+        candidates = self.model.recommend(str(user_id), events, min(len(self.model.articles), topn + len(ignored)))
+        rows = [item for item in candidates if item["content_id"] not in ignored][:topn]
+        result = pd.DataFrame(rows).rename(columns={"content_id": "contentId", "score": "recStrength"})
         if verbose:
             if self.items_df is None:
-                raise Exception('"items_df" is required in verbose mode')
-
-            recommendations_df = recommendations_df.merge(self.items_df, how='left',
-                                                          left_on='contentId',
-                                                          right_on='contentId')[
-                ['recStrength', 'contentId', 'title', 'url', 'lang']]
-
-        return recommendations_df
+                raise ValueError("items_df is required in verbose mode")
+            result = result.merge(self.items_df, how="left", on="contentId", suffixes=("", "_metadata"))
+        return result
